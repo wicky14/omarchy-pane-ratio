@@ -501,10 +501,10 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(layout_store.saved[1], "scrolling")
         self.assertIn("workspace.id~=1", fake.expression)
         self.assertIn('workspace.tiled_layout~="dwindle"', fake.expression)
-        self.assertIn('layout = "scrolling"', fake.expression)
+        self.assertIn('o.workspace_mode({ workspace = "1", mode = "scrolling" })', fake.expression)
         self.assertLess(
             fake.expression.index(pane_ratio.LUA_NO_SPECIAL_WORKSPACE_GUARD),
-            fake.expression.index("hl.workspace_rule"),
+            fake.expression.index("o.workspace_mode"),
         )
 
     def test_special_overlay_opening_before_layout_eval_is_rejected(self):
@@ -685,7 +685,7 @@ class IntentStoreTests(unittest.TestCase):
             rule = state / "7.lua"
             self.assertEqual(
                 rule.read_text(),
-                'hl.workspace_rule({ workspace = "7", layout = "scrolling" })\n',
+                'o.workspace_mode({ workspace = "7", mode = "scrolling" })\n',
             )
             self.assertEqual(stat.S_IMODE(rule.stat().st_mode), 0o600)
 
@@ -1309,6 +1309,182 @@ class ReconcileTests(unittest.TestCase):
                 self.StaticHyprctl(workspace(), clients), store
             )
             self.assertEqual(state.phase, "applied")
+
+
+class Omarchy46AndWorkspaceSelectionTests(unittest.TestCase):
+    class MultiWorkspaceHyprctl:
+        def __init__(self, active_id=1, workspaces=None, all_clients=None):
+            self.active_id = active_id
+            self.workspaces = workspaces or [
+                workspace(id=1, name="1", windows=2),
+                workspace(id=2, name="2", tiledLayout="scrolling", windows=1),
+            ]
+            self.all_clients = all_clients if all_clients is not None else [
+                client("0x1", 0, 0, 500, 800),
+                client("0x2", 505, 0, 500, 800),
+                client("0x3", 0, 0, 800, 800, workspace={"id": 2, "name": "2"}),
+            ]
+            self.expressions = []
+
+        def json(self, maximum_bytes, *arguments, deadline=None):
+            if arguments == ("monitors",):
+                active = next(
+                    (ws for ws in self.workspaces if ws["id"] == self.active_id),
+                    self.workspaces[0],
+                )
+                return [
+                    {
+                        "focused": True,
+                        "activeWorkspace": {
+                            "address": str(active["id"]),
+                            "id": active["id"],
+                            "type": "normal",
+                            "name": active["name"],
+                        },
+                        "specialWorkspace": {"address": "", "type": "", "name": ""},
+                    }
+                ]
+            if arguments == ("activeworkspace",):
+                return next(
+                    (ws for ws in self.workspaces if ws["id"] == self.active_id),
+                    self.workspaces[0],
+                )
+            if arguments == ("workspaces",):
+                return list(self.workspaces)
+            if arguments == ("clients",):
+                return list(self.all_clients)
+            return SPLIT_BIAS
+
+        def eval(self, expression, *, deadline=None):
+            self.expressions.append(expression)
+            for ws in self.workspaces:
+                if f'workspace = "{ws["id"]}"' in expression:
+                    if 'mode = "scrolling"' in expression or 'layout = "scrolling"' in expression:
+                        ws["tiledLayout"] = "scrolling"
+                    elif 'mode = "dwindle"' in expression or 'layout = "dwindle"' in expression:
+                        ws["tiledLayout"] = "dwindle"
+
+    def test_hyprland_057_empty_special_workspace_without_id_uses_active(self):
+        monitors = [
+            {
+                "focused": True,
+                "activeWorkspace": {"address": "3", "id": 3, "type": "normal", "name": "3"},
+                "specialWorkspace": {"address": "", "type": "", "name": ""},
+            }
+        ]
+        result = pane_ratio.focused_workspace_identity(monitors)
+        self.assertEqual(result.kind, "numbered")
+        self.assertEqual(result.selector, "id:3")
+
+    def test_hyprland_057_active_special_workspace_without_id_is_special(self):
+        monitors = [
+            {
+                "focused": True,
+                "activeWorkspace": {"address": "1", "id": 1, "type": "normal", "name": "1"},
+                "specialWorkspace": {
+                    "address": "0xabc",
+                    "type": "special",
+                    "name": "special:scratch",
+                },
+            }
+        ]
+        result = pane_ratio.focused_workspace_identity(monitors)
+        self.assertEqual(result.kind, "special")
+        self.assertEqual(result.display_name, "special:scratch")
+        self.assertIsNone(result.selector)
+
+    def test_intent_set_for_non_active_workspace_persists_without_mutating_active(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            store = pane_ratio.IntentStore(base / "state")
+            layout_store = pane_ratio.WorkspaceLayoutStore(base / "workspace-layouts")
+            hyprctl = self.MultiWorkspaceHyprctl()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = pane_ratio.execute(
+                    ["intent", "set", "2:1", "--workspace", "id:2"],
+                    hyprctl,
+                    store,
+                    pane_ratio.PRESETS,
+                    layout_store,
+                )
+            payload = json.loads(output.getvalue())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["selectedTarget"], "id:2")
+            self.assertFalse(payload["targetIsActive"])
+            self.assertEqual(payload["workspace"]["selector"], "id:2")
+            self.assertEqual(store.resolve(identity(id=2, name="2")), ("2:1", False))
+            self.assertEqual(store.resolve(identity(id=1, name="1")), ("", False))
+            self.assertEqual(hyprctl.expressions, [])
+            self.assertTrue(
+                any(item["selector"] == "id:2" for item in payload["workspaces"])
+            )
+
+    def test_split_toggle_on_non_active_workspace_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            store = pane_ratio.IntentStore(base / "state")
+            layout_store = pane_ratio.WorkspaceLayoutStore(base / "workspace-layouts")
+            hyprctl = self.MultiWorkspaceHyprctl()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = pane_ratio.execute(
+                    ["split", "toggle", "--workspace", "id:2"],
+                    hyprctl,
+                    store,
+                    pane_ratio.PRESETS,
+                    layout_store,
+                )
+            payload = json.loads(output.getvalue())
+            self.assertEqual(code, 2)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["reasonCode"], "focus_required")
+            self.assertEqual(hyprctl.expressions, [])
+
+    def test_floating_layout_persists_and_blocks_named_workspaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            store = pane_ratio.IntentStore(base / "state")
+            layout_store = pane_ratio.WorkspaceLayoutStore(base / "workspace-layouts")
+            hyprctl = self.MultiWorkspaceHyprctl()
+            state = pane_ratio.set_workspace_layout(
+                hyprctl, store, layout_store, "floating", target_selector="id:4"
+            )
+            self.assertEqual(state.layout, "floating")
+            self.assertEqual(state.phase, "layout_floating")
+            self.assertIn('mode = "floating"', hyprctl.expressions[-1])
+            self.assertEqual(
+                (base / "workspace-layouts" / "4.lua").read_text(),
+                'o.workspace_mode({ workspace = "4", mode = "floating" })\n',
+            )
+            self.assertEqual(
+                layout_store.read_mode(identity(id=4, name="4")), "floating"
+            )
+            named_state = pane_ratio.set_workspace_layout(
+                hyprctl, store, layout_store, "floating", target_selector="name:dev"
+            )
+            self.assertEqual(named_state.phase, "paused_mode")
+            self.assertIn("numbered workspaces", named_state.message)
+
+    def test_layout_toggle_cycles_dwindle_scrolling_and_resets_floating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            store = pane_ratio.IntentStore(base / "state")
+            layout_store = pane_ratio.WorkspaceLayoutStore(base / "workspace-layouts")
+            hyprctl = self.MultiWorkspaceHyprctl()
+            # id:1 starts dwindle -> scrolling
+            hyprctl.workspaces[0]["tiledLayout"] = "dwindle"
+            s1 = pane_ratio.set_workspace_layout(hyprctl, store, layout_store, "toggle")
+            self.assertEqual(s1.layout, "scrolling")
+            # scrolling -> dwindle
+            s2 = pane_ratio.set_workspace_layout(hyprctl, store, layout_store, "toggle")
+            self.assertEqual(s2.layout, "dwindle")
+            # floating -> dwindle
+            s3 = pane_ratio.set_workspace_layout(hyprctl, store, layout_store, "floating")
+            self.assertEqual(s3.layout, "floating")
+            s4 = pane_ratio.set_workspace_layout(hyprctl, store, layout_store, "toggle")
+            self.assertEqual(s4.layout, "dwindle")
 
 
 if __name__ == "__main__":

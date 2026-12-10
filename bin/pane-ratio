@@ -51,12 +51,14 @@ PRESETS = {
 }
 ADDRESS_RE = re.compile(r"0x[0-9A-Fa-f]+")
 MAX_WORKSPACE_BYTES = 65536
+MAX_WORKSPACES_BYTES = 262144
 MAX_MONITORS_BYTES = 262144
 MAX_CLIENTS_BYTES = 1048576
 MAX_OPTION_BYTES = 16384
 MAX_EVAL_BYTES = 65536
 MAX_CLIENTS = 4096
 MAX_MONITORS = 64
+MAX_WORKSPACES = 128
 COMMAND_TIMEOUT_SECONDS = 2.0
 APPLY_TIMEOUT_SECONDS = 5.0
 LOCK_TIMEOUT_SECONDS = 20.0
@@ -68,7 +70,8 @@ LUA_NO_SPECIAL_WORKSPACE_GUARD = (
 RATIO_TOLERANCE = 0.035
 MAX_STATE_BYTES = 65536
 MAX_CONFIG_BYTES = 16384
-WORKSPACE_LAYOUTS = ("dwindle", "scrolling")
+TILED_WORKSPACE_LAYOUTS = ("dwindle", "scrolling")
+WORKSPACE_LAYOUTS = ("dwindle", "scrolling", "floating")
 
 
 class WorkspaceLayoutPersistenceError(PaneRatioError):
@@ -94,6 +97,7 @@ class LayoutState:
     phase: str = "unknown"
     intent_ratio: str = ""
     reason_code: str = "none"
+    target_is_active: bool = True
 
     @property
     def workspace(self) -> int:
@@ -106,7 +110,8 @@ class LayoutState:
     @property
     def split_eligible(self) -> bool:
         return (
-            self.identity.supported
+            self.target_is_active
+            and self.identity.supported
             and self.layout == "dwindle"
             and self.tiled_windows == 2
             and self.orientation in ("horizontal", "vertical")
@@ -115,7 +120,10 @@ class LayoutState:
 
     @property
     def layout_eligible(self) -> bool:
-        return self.identity.supported and self.layout in WORKSPACE_LAYOUTS
+        return self.identity.supported and (
+            self.layout in WORKSPACE_LAYOUTS
+            or (not self.target_is_active and self.layout == "unknown")
+        )
 
     def public(
         self,
@@ -123,8 +131,10 @@ class LayoutState:
         *,
         ok: bool = True,
         presets: dict[str, tuple[float, float]] | None = None,
+        selected_target: str | None = None,
+        workspaces: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "schemaVersion": PROTOCOL_SCHEMA_VERSION,
             "ok": ok,
             "operation": operation,
@@ -140,8 +150,13 @@ class LayoutState:
             "state": self.phase,
             "splitEligible": self.split_eligible,
             "layoutEligible": self.layout_eligible,
+            "targetIsActive": self.target_is_active,
             "message": self.message,
         }
+        if selected_target is not None:
+            payload["selectedTarget"] = selected_target
+        if workspaces is not None:
+            payload["workspaces"] = workspaces
         if presets is not None:
             payload["presets"] = [
                 {"label": label, "leftShare": values[1]}
@@ -155,10 +170,12 @@ class LayoutState:
         phase: str,
         message: str,
         reason_code: str | None = None,
+        *,
+        layout: str | None = None,
     ) -> "LayoutState":
         return LayoutState(
             self.identity,
-            self.layout,
+            layout or self.layout,
             self.tiled_windows,
             self.orientation,
             self.ratio,
@@ -170,6 +187,7 @@ class LayoutState:
             phase,
             ratio,
             reason_code or self.reason_code,
+            self.target_is_active,
         )
 
 
@@ -713,16 +731,74 @@ class WorkspaceLayoutStore:
                 reason_code="state_permission",
             ) from error
 
+    def _read_lua_file(self, filename: str) -> str | None:
+        try:
+            directory_fd = self._open_directory()
+        except PaneRatioError:
+            return None
+        try:
+            try:
+                descriptor = os.open(
+                    filename,
+                    os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory_fd,
+                )
+            except OSError:
+                return None
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+                    return None
+                raw = os.read(descriptor, MAX_CONFIG_BYTES)
+                return raw.decode("utf-8", "replace")
+            except OSError:
+                return None
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(directory_fd)
+
+    def read_default_mode(self) -> str | None:
+        content = self._read_lua_file("default.lua")
+        if not content:
+            return None
+        match = re.search(r'default\s*=\s*"(dwindle|scrolling|floating)"', content)
+        return match.group(1) if match else None
+
+    def read_mode(self, identity: WorkspaceIdentity) -> str | None:
+        if not identity.supported:
+            return None
+        content = self._read_lua_file(identity.layout_filename())
+        if content:
+            match = re.search(
+                r'(?:mode|layout)\s*=\s*"(dwindle|scrolling|floating)"', content
+            )
+            if match:
+                return match.group(1)
+        if identity.kind == "numbered":
+            return self.read_default_mode()
+        return None
+
     def save(self, identity: WorkspaceIdentity, layout: str) -> None:
         if not identity.supported or layout not in WORKSPACE_LAYOUTS:
             raise PaneRatioError(
                 "invalid workspace layout rule", reason_code="invalid_layout_rule"
             )
+        if identity.kind != "numbered" and layout == "floating":
+            raise PaneRatioError(
+                "floating layout is only supported on numbered workspaces",
+                reason_code="invalid_layout_rule",
+            )
         filename = identity.layout_filename()
         operand = lua_string(identity.layout_operand())
-        encoded = (
-            f'hl.workspace_rule({{ workspace = {operand}, layout = "{layout}" }})\n'
-        ).encode()
+        if identity.kind == "numbered":
+            encoded = (
+                f'o.workspace_mode({{ workspace = {operand}, mode = "{layout}" }})\n'
+            ).encode()
+        else:
+            encoded = (
+                f'hl.workspace_rule({{ workspace = {operand}, layout = "{layout}" }})\n'
+            ).encode()
         directory_fd = self._open_directory()
         temporary: str | None = None
         replaced = False
@@ -899,6 +975,20 @@ class Hyprctl:
             [self.executable, "eval", expression], MAX_EVAL_BYTES, deadline
         )
 
+    def notify_layout_change(self) -> None:
+        shell_cli = "/usr/bin/omarchy-shell"
+        if not os.path.exists(shell_cli):
+            return
+        for target in ("omarchy.workspaces", "omarchy.dock"):
+            try:
+                bounded_command(
+                    [shell_cli, "-q", target, "refresh"],
+                    4096,
+                    time.monotonic() + 0.5,
+                )
+            except PaneRatioError:
+                pass
+
 
 def _integer(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -940,7 +1030,19 @@ def focused_workspace_identity(monitors: Any) -> WorkspaceIdentity:
         )
     special_id = _integer(special.get("id"))
     special_name = special.get("name")
-    if special_id == 0 and special_name == "":
+    special_address = special.get("address")
+    special_type = special.get("type")
+    if (
+        special_name == ""
+        and (
+            special_id == 0
+            or (
+                special_id is None
+                and special_address in (None, "")
+                and special_type in (None, "")
+            )
+        )
+    ):
         return workspace_identity(monitor.get("activeWorkspace"))
     special_identity = workspace_identity(special)
     if special_identity.kind != "special":
@@ -967,12 +1069,19 @@ def analyze(
     clients: Any,
     split_bias: Any,
     presets: dict[str, tuple[float, float]] = PRESETS,
+    *,
+    effective_layout: str | None = None,
+    target_is_active: bool = True,
 ) -> LayoutState:
     identity = workspace_identity(workspace)
     workspace_id = identity.raw_id
     workspace_object = workspace if isinstance(workspace, dict) else {}
     layout = workspace_object.get("tiledLayout")
     layout = layout if isinstance(layout, str) else "unknown"
+    if effective_layout in WORKSPACE_LAYOUTS and (
+        effective_layout == "floating" or layout == "unknown"
+    ):
+        layout = effective_layout
     active_address = workspace_object.get("lastwindow")
     active_address = active_address if isinstance(active_address, str) else ""
 
@@ -997,6 +1106,7 @@ def analyze(
             phase,
             "",
             reason_code,
+            target_is_active,
         )
 
     if identity.kind == "unknown":
@@ -1107,6 +1217,24 @@ def analyze(
             "paused_mode",
             "",
             "ambiguous_split",
+            target_is_active,
+        )
+    if not target_is_active:
+        return LayoutState(
+            identity,
+            layout,
+            2,
+            "horizontal" if horizontal else "vertical",
+            _ratio_label(left[2] / (left[2] + right[2]), presets) if horizontal else "",
+            left[2] / (left[2] + right[2]) if horizontal else None,
+            sorted_addresses,
+            active_address,
+            False,
+            "Switch to this workspace to adjust its live windows.",
+            "paused_mode",
+            "",
+            "focus_required",
+            False,
         )
     if active_address not in sorted_addresses:
         return LayoutState(
@@ -1123,6 +1251,7 @@ def analyze(
             "paused_mode",
             "",
             "focus_required",
+            True,
         )
 
     if vertical:
@@ -1140,6 +1269,7 @@ def analyze(
             "paused_mode",
             "",
             "vertical_split",
+            True,
         )
 
     left_share = left[2] / (left[2] + right[2])
@@ -1157,6 +1287,7 @@ def analyze(
         "eligible",
         "",
         "ready",
+        True,
     )
 
 
@@ -1184,6 +1315,8 @@ def read_state(
     presets: dict[str, tuple[float, float]] = PRESETS,
     workspace: Any | None = None,
     active_identity: WorkspaceIdentity | None = None,
+    layout_store: WorkspaceLayoutStore | None = None,
+    ignore_saved_mode: bool = False,
 ) -> LayoutState:
     if active_identity is None:
         active_identity = active_workspace_identity(hyprctl, deadline=deadline)
@@ -1212,7 +1345,261 @@ def read_state(
     split_bias = hyprctl.json(
         MAX_OPTION_BYTES, "getoption", "dwindle:split_bias", deadline=deadline
     )
-    return analyze(workspace, clients, split_bias, presets)
+    effective_layout = None
+    read_mode = getattr(layout_store, "read_mode", None)
+    if callable(read_mode) and not ignore_saved_mode:
+        effective_layout = read_mode(active_identity)
+    return analyze(
+        workspace,
+        clients,
+        split_bias,
+        presets,
+        effective_layout=effective_layout,
+        target_is_active=True,
+    )
+
+
+def _selector_identity(
+    selector: str, workspaces: list[Any] | None = None
+) -> WorkspaceIdentity:
+    validated = validate_selector(selector)
+    if isinstance(workspaces, list):
+        for candidate in workspaces:
+            ident = workspace_identity(candidate)
+            if ident.selector == validated:
+                return ident
+    if validated.startswith("id:"):
+        raw_id = int(validated[3:])
+        return WorkspaceIdentity("numbered", raw_id, str(raw_id), validated)
+    name = validated[5:]
+    return WorkspaceIdentity("named", -1, name, validated)
+
+
+def _find_workspace_object(
+    selector: str, workspaces: Any
+) -> dict[str, Any] | None:
+    if not isinstance(workspaces, list) or len(workspaces) > MAX_WORKSPACES:
+        return None
+    for candidate in workspaces:
+        if workspace_identity(candidate).selector == selector and isinstance(
+            candidate, dict
+        ):
+            return candidate
+    return None
+
+
+def read_target_state(
+    hyprctl: Hyprctl,
+    target_selector: str | None = None,
+    *,
+    deadline: float | None = None,
+    presets: dict[str, tuple[float, float]] = PRESETS,
+    layout_store: WorkspaceLayoutStore | None = None,
+    ignore_saved_mode: bool = False,
+) -> tuple[LayoutState, bool]:
+    if not target_selector or target_selector == "active":
+        return (
+            read_state(
+                hyprctl,
+                deadline=deadline,
+                presets=presets,
+                layout_store=layout_store,
+                ignore_saved_mode=ignore_saved_mode,
+            ),
+            True,
+        )
+
+    active_identity = active_workspace_identity(hyprctl, deadline=deadline)
+    workspaces = hyprctl.json(MAX_WORKSPACES_BYTES, "workspaces", deadline=deadline)
+    if not isinstance(workspaces, list) or len(workspaces) > MAX_WORKSPACES:
+        raise TransientPaneRatioError(
+            "hyprctl returned an invalid workspace list",
+            reason_code="hyprctl_invalid_json",
+        )
+    target_identity = _selector_identity(target_selector, workspaces)
+    is_active = _same_workspace(target_identity, active_identity)
+    if is_active:
+        return (
+            read_state(
+                hyprctl,
+                deadline=deadline,
+                presets=presets,
+                active_identity=active_identity,
+                layout_store=layout_store,
+                ignore_saved_mode=ignore_saved_mode,
+            ),
+            True,
+        )
+
+    workspace_object = _find_workspace_object(target_selector, workspaces)
+    open_in_hyprland = workspace_object is not None
+    if workspace_object is None:
+        read_default = getattr(layout_store, "read_default_mode", None)
+        default_mode = read_default() if callable(read_default) else None
+        default_tiled = (
+            default_mode if default_mode in TILED_WORKSPACE_LAYOUTS else "dwindle"
+        )
+        workspace_object = {
+            "id": target_identity.raw_id,
+            "name": target_identity.display_name,
+            "tiledLayout": default_tiled,
+            "lastwindow": "",
+            "hasfullscreen": False,
+        }
+    clients = hyprctl.json(MAX_CLIENTS_BYTES, "clients", deadline=deadline)
+    split_bias = hyprctl.json(
+        MAX_OPTION_BYTES, "getoption", "dwindle:split_bias", deadline=deadline
+    )
+    effective_layout = None
+    read_mode = getattr(layout_store, "read_mode", None)
+    if callable(read_mode) and not ignore_saved_mode:
+        effective_layout = read_mode(target_identity)
+    state = analyze(
+        workspace_object,
+        clients,
+        split_bias,
+        presets,
+        effective_layout=effective_layout,
+        target_is_active=False,
+    )
+    return state, open_in_hyprland
+
+
+def list_selectable_workspaces(
+    hyprctl: Hyprctl,
+    store: IntentStore,
+    layout_store: WorkspaceLayoutStore,
+    active_state: LayoutState,
+    *,
+    workspaces_raw: Any | None = None,
+) -> list[dict[str, Any]]:
+    if workspaces_raw is None:
+        workspaces_raw = hyprctl.json(MAX_WORKSPACES_BYTES, "workspaces")
+    if not isinstance(workspaces_raw, list) or len(workspaces_raw) > MAX_WORKSPACES:
+        raise TransientPaneRatioError(
+            "hyprctl returned an invalid workspace list",
+            reason_code="hyprctl_invalid_json",
+        )
+    intentions = store.load()
+    default_mode = layout_store.read_default_mode() or "dwindle"
+    active_selector = (
+        active_state.identity.selector if active_state.identity.supported else None
+    )
+
+    entries_by_selector: dict[str, dict[str, Any]] = {}
+    for candidate in workspaces_raw:
+        ident = workspace_identity(candidate)
+        if not ident.supported or ident.selector is None:
+            continue
+        layout = candidate.get("tiledLayout")
+        layout = layout if isinstance(layout, str) else "unknown"
+        saved_mode = layout_store.read_mode(ident)
+        if saved_mode == "floating":
+            layout = "floating"
+        windows = _integer(candidate.get("windows"))
+        windows = max(0, min(4096, windows)) if windows is not None else 0
+        entries_by_selector[ident.selector] = {
+            "selector": ident.selector,
+            "kind": ident.kind,
+            "rawId": ident.raw_id,
+            "name": ident.display_name,
+            "layout": layout,
+            "intentRatio": intentions.get(ident.selector, ""),
+            "active": ident.selector == active_selector,
+            "windows": windows,
+        }
+
+    for slot in range(1, 6):
+        selector = f"id:{slot}"
+        if selector not in entries_by_selector:
+            ident = WorkspaceIdentity("numbered", slot, str(slot), selector)
+            mode = layout_store.read_mode(ident) or default_mode
+            entries_by_selector[selector] = {
+                "selector": selector,
+                "kind": "numbered",
+                "rawId": slot,
+                "name": str(slot),
+                "layout": mode,
+                "intentRatio": intentions.get(selector, ""),
+                "active": selector == active_selector,
+                "windows": 0,
+            }
+
+    for selector, ratio in intentions.items():
+        if selector not in entries_by_selector:
+            ident = _selector_identity(selector)
+            mode = layout_store.read_mode(ident) or (
+                default_mode if ident.kind == "numbered" else "dwindle"
+            )
+            entries_by_selector[selector] = {
+                "selector": selector,
+                "kind": ident.kind,
+                "rawId": ident.raw_id,
+                "name": ident.display_name,
+                "layout": mode,
+                "intentRatio": ratio,
+                "active": selector == active_selector,
+                "windows": 0,
+            }
+
+    def sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+        if entry["kind"] == "numbered":
+            return (0, entry["rawId"], entry["name"])
+        return (1, 0, entry["name"].lower())
+
+    ordered = sorted(entries_by_selector.values(), key=sort_key)[: MAX_WORKSPACES - 1]
+    result: list[dict[str, Any]] = []
+    if active_state.identity.supported:
+        active_label_name = active_state.identity.display_name
+        active_entry = {
+            "selector": "active",
+            "label": f"Active ({active_label_name})",
+            "kind": active_state.identity.kind,
+            "rawId": active_state.identity.raw_id,
+            "layout": active_state.layout,
+            "intentRatio": intentions.get(active_state.identity.selector or "", ""),
+            "active": True,
+            "windows": active_state.tiled_windows,
+        }
+    else:
+        active_entry = {
+            "selector": "active",
+            "label": "Active workspace",
+            "kind": active_state.identity.kind,
+            "rawId": active_state.identity.raw_id,
+            "layout": active_state.layout,
+            "intentRatio": "",
+            "active": True,
+            "windows": 0,
+        }
+    result.append(active_entry)
+    for entry in ordered:
+        prefix = (
+            f"Workspace {entry['name']}"
+            if entry["kind"] == "numbered"
+            else f"Named: {entry['name']}"
+        )
+        suffix_parts = []
+        if entry["active"]:
+            suffix_parts.append("active")
+        if entry["layout"] in WORKSPACE_LAYOUTS:
+            suffix_parts.append(entry["layout"])
+        if entry["intentRatio"]:
+            suffix_parts.append(entry["intentRatio"])
+        label = prefix + (f" ({', '.join(suffix_parts)})" if suffix_parts else "")
+        result.append(
+            {
+                "selector": entry["selector"],
+                "label": label[:160],
+                "kind": entry["kind"],
+                "rawId": entry["rawId"],
+                "layout": entry["layout"],
+                "intentRatio": entry["intentRatio"],
+                "active": entry["active"],
+                "windows": entry["windows"],
+            }
+        )
+    return result
 
 
 def apply_ratio(
@@ -1363,8 +1750,19 @@ def _intent_for_state(
     return store.resolve(state.identity)
 
 
-def status_with_intent(hyprctl: Hyprctl, store: IntentStore) -> LayoutState:
-    state = read_state(hyprctl, presets=store.presets)
+def status_with_intent(
+    hyprctl: Hyprctl,
+    store: IntentStore,
+    *,
+    layout_store: WorkspaceLayoutStore | None = None,
+    target_selector: str | None = None,
+) -> LayoutState:
+    state, _open_in_hyprland = read_target_state(
+        hyprctl,
+        target_selector,
+        presets=store.presets,
+        layout_store=layout_store,
+    )
     if not state.identity.supported:
         return state
     intention, migration_required = _intent_for_state(state, store)
@@ -1395,13 +1793,24 @@ def reconcile(
     expected_identity: WorkspaceIdentity | None = None,
     workspace: Any | None = None,
     active_identity: WorkspaceIdentity | None = None,
+    layout_store: WorkspaceLayoutStore | None = None,
+    target_selector: str | None = None,
 ) -> LayoutState:
-    state = read_state(
-        hyprctl,
-        presets=store.presets,
-        workspace=workspace,
-        active_identity=active_identity,
-    )
+    if target_selector and target_selector != "active":
+        state, _open_in_hyprland = read_target_state(
+            hyprctl,
+            target_selector,
+            presets=store.presets,
+            layout_store=layout_store,
+        )
+    else:
+        state = read_state(
+            hyprctl,
+            presets=store.presets,
+            workspace=workspace,
+            active_identity=active_identity,
+            layout_store=layout_store,
+        )
     if expected_identity is not None and not _same_workspace(
         state.identity, expected_identity
     ):
@@ -1441,7 +1850,11 @@ def reconcile(
     )
 
 
-def reconcile_background(hyprctl: Hyprctl, store: IntentStore) -> LayoutState:
+def reconcile_background(
+    hyprctl: Hyprctl,
+    store: IntentStore,
+    layout_store: WorkspaceLayoutStore | None = None,
+) -> LayoutState:
     identity = active_workspace_identity(hyprctl)
     if not identity.supported:
         return read_state(
@@ -1470,7 +1883,24 @@ def reconcile_background(hyprctl: Hyprctl, store: IntentStore) -> LayoutState:
             "",
             reason,
         )
-    return reconcile(hyprctl, store, active_identity=identity)
+    state = read_state(
+        hyprctl,
+        presets=store.presets,
+        active_identity=identity,
+        layout_store=layout_store,
+    )
+    if not state.identity.supported:
+        return state
+    classified = classify_with_intent(state, intention)
+    if classified.phase != "eligible":
+        return classified
+    return apply_ratio(
+        hyprctl,
+        intention,
+        store.presets,
+        expected_identity=state.identity,
+        initial_state=state,
+    )
 
 
 def toggle_split(hyprctl: Hyprctl, store: IntentStore) -> LayoutState:
@@ -1577,25 +2007,80 @@ def toggle_split(hyprctl: Hyprctl, store: IntentStore) -> LayoutState:
     )
 
 
+def _lua_layout_apply(identity: WorkspaceIdentity, mode: str) -> str:
+    operand = lua_string(identity.layout_operand())
+    if identity.kind == "numbered":
+        if mode == "floating":
+            return (
+                'if type(o)~="table" or type(o.workspace_mode)~="function" then '
+                'error("Pane Ratio floating layout requires Omarchy workspace modes") end;'
+                f'o.workspace_mode({{ workspace = {operand}, mode = "floating" }})'
+            )
+        return (
+            'if type(o)=="table" and type(o.workspace_mode)=="function" then '
+            f'o.workspace_mode({{ workspace = {operand}, mode = "{mode}" }}) '
+            f'else hl.workspace_rule({{ workspace = {operand}, layout = "{mode}" }}) end'
+        )
+    if mode == "floating":
+        raise PaneRatioError(
+            "Floating layout is only supported on numbered workspaces.",
+            reason_code="invalid_layout_rule",
+        )
+    return f'hl.workspace_rule({{ workspace = {operand}, layout = "{mode}" }})'
+
+
+def _lua_layout_guard_expression(
+    state: LayoutState, target_mode: str, current_mode: str
+) -> str:
+    apply_call = _lua_layout_apply(state.identity, target_mode)
+    if not state.target_is_active:
+        return LUA_NO_SPECIAL_WORKSPACE_GUARD + apply_call
+    layout_guard = (
+        f'or workspace.tiled_layout~="{current_mode}" '
+        if current_mode in TILED_WORKSPACE_LAYOUTS
+        else ""
+    )
+    return (
+        "local workspace=hl.get_active_workspace();"
+        f"if workspace==nil or {_lua_workspace_guard(state.identity)} "
+        f'{layout_guard}then error("Pane Ratio workspace changed") end;'
+        + LUA_NO_SPECIAL_WORKSPACE_GUARD
+        + apply_call
+    )
+
+
 def set_workspace_layout(
     hyprctl: Hyprctl,
     store: IntentStore,
     layout_store: WorkspaceLayoutStore,
     target: str,
+    target_selector: str | None = None,
 ) -> LayoutState:
     if target not in (*WORKSPACE_LAYOUTS, "toggle"):
         raise PaneRatioError("unsupported workspace layout")
     deadline = time.monotonic() + APPLY_TIMEOUT_SECONDS
-    first = read_state(hyprctl, deadline=deadline, presets=store.presets)
+    first, _open_in_hyprland = read_target_state(
+        hyprctl,
+        target_selector,
+        deadline=deadline,
+        presets=store.presets,
+        layout_store=layout_store,
+    )
     intention, _migration_required = _intent_for_state(first, store)
     if not first.layout_eligible:
         return first.with_intent(
             intention,
             "paused_mode",
-            "Workspace layout switching supports regular Dwindle and Scrolling workspaces only.",
+            "Workspace layout switching supports regular Dwindle, Scrolling, and Floating workspaces only.",
         )
     if target == "toggle":
         target = "scrolling" if first.layout == "dwindle" else "dwindle"
+    if target == "floating" and first.identity.kind != "numbered":
+        return first.with_intent(
+            intention,
+            "paused_mode",
+            "Floating layout is only supported on numbered workspaces.",
+        )
     if first.layout == target:
         warning = ""
         try:
@@ -1610,17 +2095,16 @@ def set_workspace_layout(
             f"Workspace already uses {target.title()}." + warning,
         )
 
-    second = read_state(hyprctl, deadline=deadline, presets=store.presets)
+    second, _second_open = read_target_state(
+        hyprctl,
+        target_selector,
+        deadline=deadline,
+        presets=store.presets,
+        layout_store=layout_store,
+    )
     if not _same_workspace(second.identity, first.identity) or second.layout != first.layout:
         raise PaneRatioError("workspace layout changed while switching; try again")
-    expression = (
-        "local workspace=hl.get_active_workspace();"
-        f'if workspace==nil or {_lua_workspace_guard(second.identity)} '
-        f'or workspace.tiled_layout~="{second.layout}" then '
-        'error("Pane Ratio workspace changed") end;'
-        + LUA_NO_SPECIAL_WORKSPACE_GUARD
-        + f'hl.workspace_rule({{ workspace = {lua_string(second.identity.layout_operand())}, layout = "{target}" }})'
-    )
+    expression = _lua_layout_guard_expression(second, target, second.layout)
     hyprctl.eval(expression, deadline=deadline)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1628,9 +2112,25 @@ def set_workspace_layout(
             "Pane Ratio operation timed out", reason_code="operation_timeout"
         )
     time.sleep(min(0.08, remaining))
-    verified = read_state(hyprctl, deadline=deadline, presets=store.presets)
-    if not _same_workspace(verified.identity, first.identity) or verified.layout != target:
+    verified_raw, verified_open = read_target_state(
+        hyprctl,
+        target_selector,
+        deadline=deadline,
+        presets=store.presets,
+        layout_store=layout_store,
+        ignore_saved_mode=True,
+    )
+    if not _same_workspace(verified_raw.identity, first.identity):
         raise PaneRatioError("Hyprland did not apply the requested workspace layout")
+    if target in TILED_WORKSPACE_LAYOUTS and verified_open and verified_raw.layout != target:
+        raise PaneRatioError("Hyprland did not apply the requested workspace layout")
+    verified = verified_raw.with_intent(
+        verified_raw.intent_ratio,
+        verified_raw.phase,
+        verified_raw.message,
+        verified_raw.reason_code,
+        layout=target,
+    )
 
     durability_warning = ""
     error_to_rollback: PaneRatioError | None = None
@@ -1647,14 +2147,7 @@ def set_workspace_layout(
         error_to_rollback = error
 
     if error_to_rollback is not None:
-        rollback = (
-            "local workspace=hl.get_active_workspace();"
-            f'if workspace==nil or {_lua_workspace_guard(verified.identity)} '
-            f'or workspace.tiled_layout~="{target}" then '
-            'error("Pane Ratio workspace changed") end;'
-            + LUA_NO_SPECIAL_WORKSPACE_GUARD
-            + f'hl.workspace_rule({{ workspace = {lua_string(verified.identity.layout_operand())}, layout = "{first.layout}" }})'
-        )
+        rollback = _lua_layout_guard_expression(verified, first.layout, target)
         try:
             hyprctl.eval(rollback, deadline=deadline)
             remaining = deadline - time.monotonic()
@@ -1663,8 +2156,19 @@ def set_workspace_layout(
                     "Pane Ratio operation timed out", reason_code="operation_timeout"
                 )
             time.sleep(min(0.08, remaining))
-            restored = read_state(hyprctl, deadline=deadline, presets=store.presets)
-            if not _same_workspace(restored.identity, first.identity) or restored.layout != first.layout:
+            restored, restored_open = read_target_state(
+                hyprctl,
+                target_selector,
+                deadline=deadline,
+                presets=store.presets,
+                layout_store=layout_store,
+                ignore_saved_mode=True,
+            )
+            if not _same_workspace(restored.identity, first.identity) or (
+                first.layout in TILED_WORKSPACE_LAYOUTS
+                and restored_open
+                and restored.layout != first.layout
+            ):
                 raise PaneRatioError("Hyprland did not confirm the rollback")
         except PaneRatioError as rollback_error:
             raise PaneRatioError(
@@ -1674,17 +2178,35 @@ def set_workspace_layout(
             "could not persist workspace layout; the runtime change was restored"
         ) from error_to_rollback
 
-    final_state = read_state(hyprctl, deadline=deadline, presets=store.presets)
+    notify = getattr(hyprctl, "notify_layout_change", None)
+    if callable(notify):
+        notify()
+
+    final_state, final_open = read_target_state(
+        hyprctl,
+        target_selector,
+        deadline=deadline,
+        presets=store.presets,
+        layout_store=layout_store,
+    )
     if _same_workspace(final_state.identity, verified.identity):
-        if final_state.layout != target:
+        if final_open and final_state.layout != target:
             layout_store.save(final_state.identity, final_state.layout)
             raise PaneRatioError(
                 "workspace layout changed concurrently; the observed layout was persisted"
             )
-        verified = final_state
+        verified = final_state.with_intent(
+            final_state.intent_ratio,
+            final_state.phase,
+            final_state.message,
+            final_state.reason_code,
+            layout=target,
+        )
 
     if target == "dwindle" and intention in store.presets:
-        if not _same_workspace(final_state.identity, verified.identity):
+        if not verified.target_is_active or not _same_workspace(
+            final_state.identity, verified.identity
+        ):
             return verified.with_intent(
                 intention,
                 "layout_dwindle",
@@ -1696,6 +2218,7 @@ def set_workspace_layout(
                 hyprctl,
                 store,
                 expected_identity=verified.identity,
+                layout_store=layout_store,
             )
         except ActiveWorkspaceChangedError:
             return verified.with_intent(
@@ -1722,24 +2245,80 @@ def emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
 
 
+def _parse_cli_arguments(arguments: list[str]) -> tuple[list[str], str | None]:
+    positional: list[str] = []
+    target_selector: str | None = None
+    index = 0
+    while index < len(arguments):
+        arg = arguments[index]
+        if arg == "--workspace":
+            if index + 1 >= len(arguments) or target_selector is not None:
+                raise PaneRatioError("invalid --workspace option")
+            raw_target = arguments[index + 1]
+            index += 2
+        elif arg.startswith("--workspace="):
+            if target_selector is not None:
+                raise PaneRatioError("invalid --workspace option")
+            raw_target = arg.split("=", 1)[1]
+            index += 1
+        else:
+            positional.append(arg)
+            index += 1
+            continue
+        if raw_target != "active":
+            try:
+                validate_selector(raw_target)
+            except PaneRatioError as error:
+                raise PaneRatioError("invalid workspace selector") from error
+        target_selector = raw_target
+    return positional, target_selector
+
+
 def _operation(arguments: list[str]) -> str:
-    if arguments == ["status"]:
+    try:
+        positional, _target = _parse_cli_arguments(arguments)
+    except PaneRatioError:
+        return "unknown"
+    if positional == ["status"]:
         return "status"
-    if arguments == ["reconcile"] or arguments == ["reconcile-background"]:
+    if positional == ["reconcile"] or positional == ["reconcile-background"]:
         return "reconcile"
-    if arguments[:2] == ["intent", "set"]:
+    if positional[:2] == ["intent", "set"]:
         return "intent_set"
-    if arguments == ["intent", "clear"]:
+    if positional == ["intent", "clear"]:
         return "intent_clear"
-    if arguments == ["split", "toggle"]:
+    if positional == ["split", "toggle"]:
         return "split_toggle"
-    if arguments[:2] == ["layout", "set"]:
+    if positional[:2] == ["layout", "set"]:
         return "layout_set"
-    if arguments == ["layout", "toggle"]:
+    if positional == ["layout", "toggle"]:
         return "layout_toggle"
-    if arguments[:1] == ["apply"]:
+    if positional[:1] == ["apply"]:
         return "apply"
     return "unknown"
+
+
+def _workspaces_for_ui(
+    hyprctl: Hyprctl,
+    store: IntentStore,
+    layout_store: WorkspaceLayoutStore,
+    current_state: LayoutState,
+) -> list[dict[str, Any]] | None:
+    try:
+        raw = hyprctl.json(MAX_WORKSPACES_BYTES, "workspaces")
+    except PaneRatioError:
+        return None
+    if not isinstance(raw, list):
+        return None
+    if current_state.target_is_active:
+        active_state = current_state
+    else:
+        active_state = read_state(
+            hyprctl, presets=store.presets, layout_store=layout_store
+        )
+    return list_selectable_workspaces(
+        hyprctl, store, layout_store, active_state, workspaces_raw=raw
+    )
 
 
 def execute(
@@ -1749,68 +2328,229 @@ def execute(
     presets: dict[str, tuple[float, float]],
     layout_store: WorkspaceLayoutStore | None = None,
 ) -> int:
+    positional, target_selector = _parse_cli_arguments(arguments)
     operation = _operation(arguments)
-    if arguments == ["status"]:
-        state = status_with_intent(hyprctl, store)
-        emit(state.public(operation, presets=presets))
+    resolved_layout_store = layout_store or WorkspaceLayoutStore()
+    selected_target = target_selector or "active"
+
+    if positional == ["status"]:
+        state = status_with_intent(
+            hyprctl,
+            store,
+            layout_store=resolved_layout_store,
+            target_selector=target_selector,
+        )
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0
-    if arguments == ["reconcile"]:
-        state = reconcile(hyprctl, store)
-        emit(state.public(operation, presets=presets))
+    if positional == ["reconcile"]:
+        state = reconcile(
+            hyprctl,
+            store,
+            layout_store=resolved_layout_store,
+            target_selector=target_selector,
+        )
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0
-    if arguments == ["reconcile-background"]:
-        state = reconcile_background(hyprctl, store)
+    if positional == ["reconcile-background"]:
+        if target_selector is not None:
+            raise PaneRatioError("reconcile-background does not accept --workspace")
+        state = reconcile_background(hyprctl, store, layout_store=resolved_layout_store)
         emit(state.public(operation))
         return 0
-    if arguments == ["split", "toggle"]:
+    if positional == ["split", "toggle"]:
+        if target_selector and target_selector != "active":
+            target_state, _open = read_target_state(
+                hyprctl,
+                target_selector,
+                presets=store.presets,
+                layout_store=resolved_layout_store,
+            )
+            if not target_state.target_is_active:
+                intention, _mig = _intent_for_state(target_state, store)
+                rejected = target_state.with_intent(
+                    intention,
+                    "paused_mode",
+                    "Switch to this workspace to toggle its split.",
+                    "focus_required",
+                )
+                workspaces = _workspaces_for_ui(
+                    hyprctl, store, resolved_layout_store, rejected
+                )
+                emit(
+                    rejected.public(
+                        operation,
+                        ok=False,
+                        presets=presets,
+                        selected_target=selected_target,
+                        workspaces=workspaces,
+                    )
+                )
+                return 2
         state = toggle_split(hyprctl, store)
         success = state.phase in ("split_vertical", "split_horizontal", "applied")
-        emit(state.public(operation, ok=success, presets=presets))
+        workspaces = (
+            _workspaces_for_ui(hyprctl, store, resolved_layout_store, state)
+            if success
+            else None
+        )
+        emit(
+            state.public(
+                operation,
+                ok=success,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0 if success else 2
-    if len(arguments) == 3 and arguments[:2] == ["layout", "set"]:
-        target = arguments[2]
+    if len(positional) == 3 and positional[:2] == ["layout", "set"]:
+        target = positional[2]
         state = set_workspace_layout(
             hyprctl,
             store,
-            layout_store or WorkspaceLayoutStore(),
+            resolved_layout_store,
             target,
+            target_selector=target_selector,
         )
         success = state.phase in (
             "layout_current",
             "layout_dwindle",
             "layout_scrolling",
+            "layout_floating",
             "applied",
         )
-        emit(state.public(operation, ok=success, presets=presets))
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                ok=success,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0 if success else 2
-    if arguments == ["layout", "toggle"]:
+    if positional == ["layout", "toggle"]:
         state = set_workspace_layout(
             hyprctl,
             store,
-            layout_store or WorkspaceLayoutStore(),
+            resolved_layout_store,
             "toggle",
+            target_selector=target_selector,
         )
-        success = state.phase in ("layout_dwindle", "layout_scrolling", "applied")
-        emit(state.public(operation, ok=success, presets=presets))
+        success = state.phase in (
+            "layout_dwindle",
+            "layout_scrolling",
+            "layout_floating",
+            "applied",
+        )
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                ok=success,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0 if success else 2
-    if len(arguments) == 3 and arguments[:2] == ["intent", "set"]:
-        ratio = arguments[2]
+    if len(positional) == 3 and positional[:2] == ["intent", "set"]:
+        ratio = positional[2]
         if ratio not in presets:
             raise PaneRatioError(
                 "unsupported ratio preset", reason_code="unsupported_ratio"
             )
-        state = read_state(hyprctl, presets=presets)
+        state, _open = read_target_state(
+            hyprctl,
+            target_selector,
+            presets=presets,
+            layout_store=resolved_layout_store,
+        )
         if not state.identity.supported:
-            emit(state.public(operation, ok=False, presets=presets))
+            emit(
+                state.public(
+                    operation,
+                    ok=False,
+                    presets=presets,
+                    selected_target=selected_target,
+                )
+            )
             return 2
         store.set(state.identity, ratio)
-        state = reconcile(hyprctl, store, expected_identity=state.identity)
-        emit(state.public(operation, presets=presets))
+        if state.target_is_active:
+            state = reconcile(
+                hyprctl,
+                store,
+                expected_identity=state.identity,
+                layout_store=resolved_layout_store,
+            )
+        else:
+            state = status_with_intent(
+                hyprctl,
+                store,
+                layout_store=resolved_layout_store,
+                target_selector=target_selector,
+            )
+            if state.reason_code == "focus_required":
+                state = state.with_intent(
+                    ratio,
+                    "paused_mode",
+                    f"Saved {ratio} for workspace {state.workspace_name}. Switch to it to apply.",
+                    "focus_required",
+                )
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0
-    if arguments == ["intent", "clear"]:
-        state = read_state(hyprctl, presets=presets)
+    if positional == ["intent", "clear"]:
+        state, _open = read_target_state(
+            hyprctl,
+            target_selector,
+            presets=presets,
+            layout_store=resolved_layout_store,
+        )
         if not state.identity.supported:
-            emit(state.public(operation, ok=False, presets=presets))
+            emit(
+                state.public(
+                    operation,
+                    ok=False,
+                    presets=presets,
+                    selected_target=selected_target,
+                )
+            )
             return 2
         store.clear(state.identity)
         state = state.with_intent(
@@ -1819,14 +2559,26 @@ def execute(
             "Saved ratio removed from this workspace.",
             "no_intent",
         )
-        emit(state.public(operation, presets=presets))
+        workspaces = _workspaces_for_ui(
+            hyprctl, store, resolved_layout_store, state
+        )
+        emit(
+            state.public(
+                operation,
+                presets=presets,
+                selected_target=selected_target,
+                workspaces=workspaces,
+            )
+        )
         return 0
-    if len(arguments) == 2 and arguments[0] == "apply":
-        state = apply_ratio(hyprctl, arguments[1], presets)
+    if len(positional) == 2 and positional[0] == "apply":
+        if target_selector is not None:
+            raise PaneRatioError("apply does not accept --workspace")
+        state = apply_ratio(hyprctl, positional[1], presets)
         emit(state.public(operation, ok=state.eligible, presets=presets))
         return 0 if state.eligible else 2
     raise PaneRatioError(
-        "usage: pane-ratio status | reconcile | reconcile-background | intent set PRESET | intent clear | split toggle | layout set dwindle|scrolling | layout toggle"
+        "usage: pane-ratio status | reconcile | reconcile-background | intent set PRESET | intent clear | split toggle | layout set dwindle|scrolling|floating | layout toggle [--workspace active|SELECTOR]"
     )
 
 

@@ -31,6 +31,7 @@ STATES = frozenset(
         "layout_current",
         "layout_dwindle",
         "layout_scrolling",
+        "layout_floating",
         "error_transient",
         "error_permanent",
     }
@@ -163,16 +164,23 @@ def _valid_workspace_name(value: Any) -> str | None:
 def workspace_identity(workspace: Any) -> WorkspaceIdentity:
     if not isinstance(workspace, dict):
         return WorkspaceIdentity("unknown", 0, "", None)
+    name = _valid_workspace_name(workspace.get("name"))
+    if name is None:
+        return WorkspaceIdentity("unknown", 0, "", None)
     raw_id = workspace.get("id")
+    if name.startswith("special:"):
+        # Hyprland 0.57+ may omit "id" on specialWorkspace objects, keeping
+        # "address", "type", and "name". Preserve negative integer IDs when
+        # provided and fall back to -1 otherwise.
+        if raw_id is None and workspace.get("type") in (None, "", "special"):
+            return WorkspaceIdentity("special", -1, name, None)
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id != 0 and abs(raw_id) <= MAX_WORKSPACE_ID:
+            return WorkspaceIdentity("special", raw_id, name, None)
+        return WorkspaceIdentity("unknown", 0, "", None)
     if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id == 0:
         return WorkspaceIdentity("unknown", 0, "", None)
     if abs(raw_id) > MAX_WORKSPACE_ID:
         return WorkspaceIdentity("unknown", 0, "", None)
-    name = _valid_workspace_name(workspace.get("name"))
-    if name is None:
-        return WorkspaceIdentity("unknown", 0, "", None)
-    if name.startswith("special:"):
-        return WorkspaceIdentity("special", raw_id, name, None)
     if raw_id > 0:
         return WorkspaceIdentity("numbered", raw_id, name, f"id:{raw_id}")
     return WorkspaceIdentity("named", raw_id, name, f"name:{name}")
@@ -224,4 +232,5 @@ def error_payload(operation: str, error: PaneRatioError) -> dict[str, Any]:
         "intentRatio": "",
         "splitEligible": False,
         "layoutEligible": False,
+        "targetIsActive": False,
     }

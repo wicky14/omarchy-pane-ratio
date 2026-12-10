@@ -1,8 +1,8 @@
 import QtQuick
-import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -12,7 +12,7 @@ Panel {
 
   property var anchorItem: null
   property var hostWidget: null
-  property int focusIndex: 1
+  property int focusIndex: 0
   property int workspaceId: 0
   property string workspaceKind: "unknown"
   property string workspaceName: ""
@@ -25,6 +25,10 @@ Panel {
   property string reasonCode: "none"
   property bool backendSplitEligible: false
   property bool backendLayoutEligible: false
+  property string selectedTarget: "active"
+  property bool targetIsActive: true
+  property var workspaceEntries: []
+  property var workspaceOptions: [{ value: "active", label: "Active workspace" }]
   property string errorText: ""
   property string statusText: "Checking current workspace…"
   property string statusOutput: ""
@@ -51,16 +55,28 @@ Panel {
   readonly property bool applying: applyProcess.running || root.applyFinishing
   readonly property bool ratioAvailable: !root.busy && root.errorText === ""
     && (root.workspaceKind === "numbered" || root.workspaceKind === "named")
-  readonly property color foreground: Color.popups.text
+  readonly property color foreground: Commons.Color.popups.text
   readonly property color mutedForeground: Qt.darker(foreground, 1.45)
-  readonly property color accent: Color.accent
+  readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property int focusTargetCount: root.presets.length + 4
-    + (root.intentRatio === "" ? 0 : 1)
+  readonly property int workspaceTargetIndex: 1
+  readonly property int focusWorkspaceTargetIndex: 2
+  readonly property int firstPresetTargetIndex: 3
+  readonly property int dwindleTargetIndex: firstPresetTargetIndex + root.presets.length
+  readonly property int scrollingTargetIndex: dwindleTargetIndex + 1
+  readonly property int floatingTargetIndex: dwindleTargetIndex + 2
+  readonly property int splitTargetIndex: dwindleTargetIndex + 3
+  readonly property int clearTargetIndex: dwindleTargetIndex + 4
+  readonly property int focusTargetCount: clearTargetIndex + 1
+  readonly property bool canFocusSelectedWorkspace: !root.busy
+    && root.selectedTarget !== "active" && !root.targetIsActive
+    && (root.workspaceKind === "numbered" || root.workspaceKind === "named")
   readonly property bool splitAvailable: !root.busy && root.errorText === ""
-    && root.backendSplitEligible
+    && root.backendSplitEligible && root.targetIsActive
   readonly property bool layoutAvailable: !root.busy && root.errorText === ""
     && root.backendLayoutEligible
+  readonly property bool floatingAvailable: root.layoutAvailable
+    && root.workspaceKind === "numbered"
   readonly property var relevantEvents: [
     "openwindow", "closewindow", "movewindow", "movewindowv2",
     "changefloatingmode", "fullscreen", "activewindow", "activewindowv2",
@@ -70,19 +86,23 @@ Panel {
   ]
 
   function localPath(url) {
-    var value = String(url || "")
-    if (value.indexOf("file://") === 0) value = value.substring(7)
-    try { return decodeURIComponent(value) } catch (error) { return value }
+    const value = String(url || "")
+    const stripped = value.indexOf("file://") === 0 ? value.substring(7) : value
+    try { return decodeURIComponent(stripped) } catch (error) { return stripped }
   }
 
   function open() {
+    root.selectedTarget = "active"
     root.controller.show()
     root.focusIndex = 0
     root.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  function close() { root.controller.hide() }
+  function close() {
+    if (workspaceDropdown.popupOpen) workspaceDropdown.close()
+    root.controller.hide()
+  }
   function toggle() { root.opened ? root.close() : root.open() }
   function closeForPopoutSwitch() { root.close() }
   function switchPanel(direction) {
@@ -102,10 +122,10 @@ Panel {
   }
 
   function appendOutput(chunk, applying) {
-    var output = applying ? root.applyOutput : root.statusOutput
+    const output = applying ? root.applyOutput : root.statusOutput
     if (applying ? root.applyOutputOverflow : root.statusOutputOverflow) return
-    var value = String(chunk)
-    var remaining = root.maxOutputChars - output.length
+    const value = String(chunk)
+    const remaining = root.maxOutputChars - output.length
     if (remaining <= 0 || value.length > remaining) {
       if (applying) root.applyOutputOverflow = true
       else root.statusOutputOverflow = true
@@ -122,9 +142,31 @@ Panel {
     }
     root.refreshPending = false
     root.errorText = ""
-    root.statusText = "Checking current workspace…"
+    root.statusText = "Checking workspace…"
     root.resetOutput(false)
     statusProcess.running = true
+  }
+
+  function selectWorkspace(target) {
+    const value = String(target || "active")
+    if (value === root.selectedTarget) return
+    root.selectedTarget = value
+    root.refresh()
+  }
+
+  function focusSelectedWorkspace() {
+    if (!root.canFocusSelectedWorkspace) return
+    let targetExpr = ""
+    if (root.workspaceKind === "numbered" && root.workspaceId > 0) {
+      targetExpr = String(root.workspaceId)
+    } else if (root.workspaceKind === "named" && root.workspaceName !== "") {
+      const escaped = root.workspaceName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+      targetExpr = "name:" + escaped
+    }
+    if (targetExpr === "") return
+    Hyprland.dispatch('hl.dsp.focus({ workspace = "' + targetExpr + '" })')
+    root.selectedTarget = "active"
+    Qt.callLater(root.refresh)
   }
 
   function applyRatio(ratio) {
@@ -153,7 +195,8 @@ Panel {
   }
 
   function setWorkspaceLayout(layout) {
-    if (!root.layoutAvailable || ["dwindle", "scrolling"].indexOf(layout) < 0) return
+    if (!root.layoutAvailable || ["dwindle", "scrolling", "floating"].indexOf(layout) < 0) return
+    if (layout === "floating" && !root.floatingAvailable) return
     root.errorText = ""
     root.statusText = "Switching workspace to " + layout + "…"
     root.pendingLayout = layout
@@ -183,6 +226,7 @@ Panel {
     root.reasonCode = "internal"
     root.backendSplitEligible = false
     root.backendLayoutEligible = false
+    root.targetIsActive = true
     root.errorText = String(message || "Pane Ratio unavailable")
     root.statusText = "Pane Ratio unavailable"
   }
@@ -193,14 +237,14 @@ Panel {
       return false
     }
 
-    var parsed = protocol.parse(output, overflow)
+    const parsed = protocol.parse(output, overflow)
     if (!parsed.valid) {
       root.failClosed(parsed.error)
       return false
     }
 
     try {
-      var state = parsed.payload
+      const state = parsed.payload
       root.workspaceId = Number(state.workspace.rawId)
       root.workspaceKind = String(state.workspace.kind || "unknown")
       root.workspaceName = String(state.workspace.displayName || "")
@@ -213,10 +257,24 @@ Panel {
       root.reasonCode = String(state.reasonCode || "internal")
       root.backendSplitEligible = state.splitEligible === true
       root.backendLayoutEligible = state.layoutEligible === true
+      root.targetIsActive = state.targetIsActive !== false
+      if (typeof state.selectedTarget === "string" && state.selectedTarget !== "")
+        root.selectedTarget = state.selectedTarget
+      if (Array.isArray(state.workspaces) && state.workspaces.length > 0) {
+        const nextOptions = []
+        for (let i = 0; i < state.workspaces.length; i++) {
+          nextOptions.push({
+            value: String(state.workspaces[i].selector),
+            label: String(state.workspaces[i].label)
+          })
+        }
+        root.workspaceEntries = state.workspaces
+        root.workspaceOptions = nextOptions
+      }
       if (Array.isArray(state.presets) && state.presets.length > 0) {
-        var labels = []
-        var shares = []
-        for (var index = 0; index < state.presets.length; index++) {
+        const labels = []
+        const shares = []
+        for (let index = 0; index < state.presets.length; index++) {
           labels.push(String(state.presets[index].label || ""))
           shares.push(Number(state.presets[index].leftShare || 0.5))
         }
@@ -249,9 +307,9 @@ Panel {
       root.focusIndex = 0
       return
     }
-    var direction = delta > 0 ? 1 : -1
-    for (var step = 0; step < root.focusTargetCount; step++) {
-      var candidate = (root.focusIndex + direction + root.focusTargetCount)
+    const direction = delta > 0 ? 1 : -1
+    for (let step = 0; step < root.focusTargetCount; step++) {
+      const candidate = (root.focusIndex + direction + root.focusTargetCount)
         % root.focusTargetCount
       root.focusIndex = candidate
       if (root.focusTargetEnabled(candidate)) return
@@ -262,26 +320,35 @@ Panel {
   function focusTargetEnabled(index) {
     if (root.busy) return false
     if (index === 0) return true
-    if (index >= 1 && index <= root.presets.length) return root.ratioAvailable
-    if (index === root.presets.length + 1 || index === root.presets.length + 2)
+    if (index === root.workspaceTargetIndex) return true
+    if (index === root.focusWorkspaceTargetIndex) return root.canFocusSelectedWorkspace
+    if (index >= root.firstPresetTargetIndex
+        && index < root.firstPresetTargetIndex + root.presets.length)
+      return root.ratioAvailable
+    if (index === root.dwindleTargetIndex || index === root.scrollingTargetIndex)
       return root.layoutAvailable
-    if (index === root.presets.length + 3) return root.splitAvailable
-    return index === root.presets.length + 4 && root.intentRatio !== ""
+    if (index === root.floatingTargetIndex) return root.floatingAvailable
+    if (index === root.splitTargetIndex) return root.splitAvailable
+    return index === root.clearTargetIndex && root.intentRatio !== ""
   }
 
   function activateFocused() {
     if (root.focusIndex === 0) root.refresh()
-    else if (root.focusIndex <= root.presets.length)
-      root.applyRatio(root.presets[root.focusIndex - 1])
-    else if (root.focusIndex === root.presets.length + 1) root.setWorkspaceLayout("dwindle")
-    else if (root.focusIndex === root.presets.length + 2) root.setWorkspaceLayout("scrolling")
-    else if (root.focusIndex === root.presets.length + 3) root.toggleSplit()
-    else root.clearIntent()
+    else if (root.focusIndex === root.workspaceTargetIndex) workspaceDropdown.toggle()
+    else if (root.focusIndex === root.focusWorkspaceTargetIndex) root.focusSelectedWorkspace()
+    else if (root.focusIndex >= root.firstPresetTargetIndex
+             && root.focusIndex < root.firstPresetTargetIndex + root.presets.length)
+      root.applyRatio(root.presets[root.focusIndex - root.firstPresetTargetIndex])
+    else if (root.focusIndex === root.dwindleTargetIndex) root.setWorkspaceLayout("dwindle")
+    else if (root.focusIndex === root.scrollingTargetIndex) root.setWorkspaceLayout("scrolling")
+    else if (root.focusIndex === root.floatingTargetIndex) root.setWorkspaceLayout("floating")
+    else if (root.focusIndex === root.splitTargetIndex) root.toggleSplit()
+    else if (root.focusIndex === root.clearTargetIndex) root.clearIntent()
   }
 
   Process {
     id: statusProcess
-    command: [root.cliPath, "reconcile"]
+    command: [root.cliPath, "reconcile", "--workspace", root.selectedTarget]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) { root.appendOutput(chunk, false) }
@@ -300,7 +367,7 @@ Panel {
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      var name = String(event && event.name ? event.name : "")
+      const name = String(event && event.name ? event.name : "")
       if (root.opened && root.relevantEvents.indexOf(name) >= 0)
         panelRefreshDebounce.restart()
     }
@@ -315,7 +382,7 @@ Panel {
 
   Process {
     id: applyProcess
-    command: [root.cliPath, "intent", "set", root.pendingRatio]
+    command: [root.cliPath, "intent", "set", root.pendingRatio, "--workspace", root.selectedTarget]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) { root.appendOutput(chunk, true) }
@@ -323,7 +390,7 @@ Panel {
     stderr: SplitParser { splitMarker: ""; onRead: function(chunk) {} }
     onExited: function(exitCode) {
       root.applyFinishing = true
-      var completedRatio = root.pendingRatio
+      const completedRatio = root.pendingRatio
       Qt.callLater(function() {
         root.consumeResult(root.applyOutput, root.applyOutputOverflow, exitCode, true, completedRatio)
         root.applyFinishing = false
@@ -334,7 +401,7 @@ Panel {
 
   Process {
     id: clearProcess
-    command: [root.cliPath, "intent", "clear"]
+    command: [root.cliPath, "intent", "clear", "--workspace", root.selectedTarget]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) { root.appendOutput(chunk, true) }
@@ -352,7 +419,7 @@ Panel {
 
   Process {
     id: splitProcess
-    command: [root.cliPath, "split", "toggle"]
+    command: [root.cliPath, "split", "toggle", "--workspace", root.selectedTarget]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) { root.appendOutput(chunk, true) }
@@ -371,8 +438,8 @@ Panel {
   Process {
     id: layoutProcess
     command: root.pendingLayout === "toggle"
-      ? [root.cliPath, "layout", "toggle"]
-      : [root.cliPath, "layout", "set", root.pendingLayout]
+      ? [root.cliPath, "layout", "toggle", "--workspace", root.selectedTarget]
+      : [root.cliPath, "layout", "set", root.pendingLayout, "--workspace", root.selectedTarget]
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) { root.appendOutput(chunk, true) }
@@ -402,16 +469,32 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
+        if (workspaceDropdown.popupOpen) return
         if (dx !== 0) root.moveFocus(dx)
         else if (dy !== 0) root.moveFocus(dy)
       }
-      onActivateRequested: root.activateFocused()
-      onCloseRequested: root.close()
-      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onActivateRequested: {
+        if (workspaceDropdown.popupOpen) return
+        root.activateFocused()
+      }
+      onCloseRequested: {
+        if (workspaceDropdown.popupOpen) {
+          workspaceDropdown.close()
+          return
+        }
+        root.close()
+      }
+      onTabRequested: function(direction) {
+        if (workspaceDropdown.popupOpen) return
+        root.switchPanel(direction)
+      }
       onTextKey: function(text) {
+        if (workspaceDropdown.popupOpen) return
         if (text === "r" || text === "R") root.refresh()
+        else if (text === "w" || text === "W") workspaceDropdown.toggle()
+        else if (text === "f" || text === "F") root.focusSelectedWorkspace()
         else if (/^[1-9]$/.test(text)) {
-          var index = Number(text) - 1
+          const index = Number(text) - 1
           if (index < root.presets.length) root.applyRatio(root.presets[index])
         }
         else if (text === "d" || text === "D") root.clearIntent()
@@ -429,6 +512,7 @@ Panel {
           spacing: Style.space(10)
 
           Text {
+            textFormat: Text.PlainText
             text: "󰕭"
             color: root.accent
             font.family: root.fontFamily
@@ -441,6 +525,7 @@ Panel {
             spacing: Style.space(2)
 
             Text {
+              textFormat: Text.PlainText
               text: "Pane Ratio"
               color: root.foreground
               font.family: root.fontFamily
@@ -478,11 +563,76 @@ Panel {
         Rectangle {
           width: parent.width
           height: 1
-          color: Util.alpha(Color.popups.border, 0.28)
+          color: Util.alpha(Commons.Color.popups.border, 0.28)
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: "Target workspace"
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Dropdown {
+              id: workspaceDropdown
+              width: focusWorkspaceButton.visible
+                ? parent.width - focusWorkspaceButton.width - parent.spacing
+                : parent.width
+              showLabel: false
+              value: root.selectedTarget
+              options: root.workspaceOptions
+              foreground: root.foreground
+              background: Commons.Color.popups.background
+              popupBorder: Commons.Color.popups.border
+              accent: root.accent
+              fontFamily: root.fontFamily
+              hasCursor: root.focusIndex === root.workspaceTargetIndex
+              enabled: !root.busy
+              onChanged: function(val) { root.selectWorkspace(val) }
+              onHovered: function(hovered) {
+                if (hovered) root.focusIndex = root.workspaceTargetIndex
+              }
+              onPopupOpenChanged: {
+                if (!popupOpen && root.opened) {
+                  Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                }
+              }
+            }
+
+            Button {
+              id: focusWorkspaceButton
+              width: Style.space(76)
+              visible: root.selectedTarget !== "active" && !root.targetIsActive
+              text: "Focus"
+              tooltipText: "Switch to selected workspace (F)"
+              bordered: true
+              focusable: true
+              hasCursor: root.focusIndex === root.focusWorkspaceTargetIndex
+              enabled: root.canFocusSelectedWorkspace
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.focusSelectedWorkspace()
+              onHovered: function(hovered) {
+                if (hovered) root.focusIndex = root.focusWorkspaceTargetIndex
+              }
+            }
+          }
         }
 
         Text {
           width: parent.width
+          textFormat: Text.PlainText
           text: "Choose a left : right ratio"
           color: root.foreground
           font.family: root.fontFamily
@@ -503,7 +653,7 @@ Panel {
               required property string modelData
               required property int index
               readonly property bool selected: root.intentRatio === modelData
-              readonly property bool focused: root.focusIndex === index + 1
+              readonly property bool focused: root.focusIndex === root.firstPresetTargetIndex + index
               readonly property bool available: root.ratioAvailable
               width: (content.width - Style.space(16)) / 3
               height: Style.space(78)
@@ -577,6 +727,7 @@ Panel {
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.margins: Style.space(5)
+                textFormat: Text.PlainText
                 text: String(index + 1)
                 color: root.mutedForeground
                 font.family: root.fontFamily
@@ -589,7 +740,7 @@ Panel {
                 hoverEnabled: true
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: root.applyRatio(presetCard.modelData)
-                onEntered: root.focusIndex = presetCard.index + 1
+                onEntered: root.focusIndex = root.firstPresetTargetIndex + presetCard.index
               }
             }
           }
@@ -597,6 +748,7 @@ Panel {
 
         Text {
           width: parent.width
+          textFormat: Text.PlainText
           text: "Workspace layout"
           color: root.foreground
           font.family: root.fontFamily
@@ -609,34 +761,50 @@ Panel {
           spacing: Style.space(8)
 
           Button {
-            width: (parent.width - parent.spacing) / 2
+            width: (parent.width - parent.spacing * 2) / 3
             text: (root.layoutName === "dwindle" ? "✓  " : "") + "Dwindle"
             tooltipText: "Recursive tiling with ratio and split controls"
             bordered: root.layoutName !== "dwindle"
             focusable: true
-            hasCursor: root.focusIndex === root.presets.length + 1
+            hasCursor: root.focusIndex === root.dwindleTargetIndex
             enabled: root.layoutAvailable
             foreground: root.layoutName === "dwindle" ? root.accent : root.foreground
             fontFamily: root.fontFamily
             onClicked: root.setWorkspaceLayout("dwindle")
             onHovered: function(hovered) {
-              if (hovered) root.focusIndex = root.presets.length + 1
+              if (hovered) root.focusIndex = root.dwindleTargetIndex
             }
           }
 
           Button {
-            width: (parent.width - parent.spacing) / 2
+            width: (parent.width - parent.spacing * 2) / 3
             text: (root.layoutName === "scrolling" ? "✓  " : "") + "Scrolling"
             tooltipText: "Horizontal columns with a movable viewport"
             bordered: root.layoutName !== "scrolling"
             focusable: true
-            hasCursor: root.focusIndex === root.presets.length + 2
+            hasCursor: root.focusIndex === root.scrollingTargetIndex
             enabled: root.layoutAvailable
             foreground: root.layoutName === "scrolling" ? root.accent : root.foreground
             fontFamily: root.fontFamily
             onClicked: root.setWorkspaceLayout("scrolling")
             onHovered: function(hovered) {
-              if (hovered) root.focusIndex = root.presets.length + 2
+              if (hovered) root.focusIndex = root.scrollingTargetIndex
+            }
+          }
+
+          Button {
+            width: (parent.width - parent.spacing * 2) / 3
+            text: (root.layoutName === "floating" ? "✓  " : "") + "Floating"
+            tooltipText: "Floating windows with Omarchy titlebars"
+            bordered: root.layoutName !== "floating"
+            focusable: true
+            hasCursor: root.focusIndex === root.floatingTargetIndex
+            enabled: root.floatingAvailable
+            foreground: root.layoutName === "floating" ? root.accent : root.foreground
+            fontFamily: root.fontFamily
+            onClicked: root.setWorkspaceLayout("floating")
+            onHovered: function(hovered) {
+              if (hovered) root.focusIndex = root.floatingTargetIndex
             }
           }
         }
@@ -649,13 +817,13 @@ Panel {
           tooltipText: "Toggle the two-pane Dwindle split (S)"
           bordered: true
           focusable: true
-          hasCursor: root.focusIndex === root.presets.length + 3
+          hasCursor: root.focusIndex === root.splitTargetIndex
           enabled: root.splitAvailable
           foreground: root.foreground
           fontFamily: root.fontFamily
           onClicked: root.toggleSplit()
           onHovered: function(hovered) {
-            if (hovered) root.focusIndex = root.presets.length + 3
+            if (hovered) root.focusIndex = root.splitTargetIndex
           }
         }
 
@@ -665,12 +833,12 @@ Panel {
           tooltipText: "Remove saved ratio (D)"
           bordered: true
           focusable: true
-          hasCursor: root.focusIndex === root.presets.length + 4
+          hasCursor: root.focusIndex === root.clearTargetIndex
           enabled: !root.busy && root.intentRatio !== ""
           foreground: root.foreground
           fontFamily: root.fontFamily
           onClicked: root.clearIntent()
-          onHovered: function(hovered) { if (hovered) root.focusIndex = root.presets.length + 4 }
+          onHovered: function(hovered) { if (hovered) root.focusIndex = root.clearTargetIndex }
         }
 
         Text {
@@ -678,7 +846,7 @@ Panel {
           width: parent.width
           text: "Unavailable — " + root.errorText
           textFormat: Text.PlainText
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
@@ -697,7 +865,9 @@ Panel {
 
         Text {
           width: parent.width
-          text: "Keys 1–" + root.presets.length + " choose ratios"
+          textFormat: Text.PlainText
+          text: "Keys 1–" + root.presets.length + " ratios · W workspace"
+            + (root.canFocusSelectedWorkspace ? " · F focus" : "")
             + " · S split" + (root.intentRatio === "" ? "" : " · D forget")
             + " · L layout · R refresh"
           color: root.mutedForeground

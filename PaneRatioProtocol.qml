@@ -6,6 +6,8 @@ QtObject {
   readonly property int schemaVersion: 2
   readonly property int maxMessageChars: 240
   readonly property int maxWorkspaceNameChars: 128
+  readonly property int maxWorkspaceOptions: 128
+  readonly property int maxWorkspaceLabelChars: 160
   readonly property var operations: [
     "status", "reconcile", "intent_set", "intent_clear", "split_toggle",
     "layout_set", "layout_toggle", "apply"
@@ -15,7 +17,7 @@ QtObject {
     "paused_topology", "paused_mode", "paused_config", "special_workspace",
     "unknown_workspace", "migration_required", "split_vertical",
     "split_horizontal", "layout_current", "layout_dwindle",
-    "layout_scrolling", "error_transient", "error_permanent"
+    "layout_scrolling", "layout_floating", "error_transient", "error_permanent"
   ]
   readonly property var workspaceKinds: ["numbered", "named", "special", "unknown"]
   readonly property var reasonCodes: [
@@ -34,9 +36,23 @@ QtObject {
     return { valid: false, error: String(message || "Invalid Pane Ratio response.") }
   }
 
+  function validSelector(selector) {
+    if (typeof selector !== "string" || selector.length > root.maxWorkspaceNameChars + 8
+        || /[\u0000-\u001f\u007f]/.test(selector))
+      return false
+    if (selector === "active") return true
+    if (selector.indexOf("id:") === 0)
+      return /^[1-9][0-9]*$/.test(selector.substring(3))
+    if (selector.indexOf("name:") === 0) {
+      const name = selector.substring(5)
+      return name.length > 0 && name.indexOf("special:") !== 0
+    }
+    return false
+  }
+
   function parse(output, overflow) {
     if (overflow) return root.invalid("Pane Ratio returned too much data.")
-    var payload
+    let payload
     try {
       payload = JSON.parse(String(output || ""))
     } catch (error) {
@@ -56,7 +72,7 @@ QtObject {
     if (typeof payload.message !== "string" || payload.message.length > root.maxMessageChars
         || /[\u0000-\u001f\u007f]/.test(payload.message))
       return root.invalid("Pane Ratio response message is invalid.")
-    var workspace = payload.workspace
+    const workspace = payload.workspace
     if (!workspace || Array.isArray(workspace) || typeof workspace !== "object"
         || root.workspaceKinds.indexOf(workspace.kind) < 0
         || !Number.isInteger(workspace.rawId)
@@ -105,12 +121,34 @@ QtObject {
         || typeof payload.splitEligible !== "boolean"
         || typeof payload.layoutEligible !== "boolean")
       return root.invalid("Pane Ratio response fields are invalid.")
+    if (payload.targetIsActive !== undefined && typeof payload.targetIsActive !== "boolean")
+      return root.invalid("Pane Ratio target activity flag is invalid.")
+    if (payload.selectedTarget !== undefined && !root.validSelector(payload.selectedTarget))
+      return root.invalid("Pane Ratio selected target is invalid.")
+    if (payload.workspaces !== undefined) {
+      if (!Array.isArray(payload.workspaces) || payload.workspaces.length > root.maxWorkspaceOptions)
+        return root.invalid("Pane Ratio workspace list is invalid.")
+      for (let i = 0; i < payload.workspaces.length; i++) {
+        const item = payload.workspaces[i]
+        if (!item || typeof item !== "object"
+            || !root.validSelector(item.selector)
+            || typeof item.label !== "string" || item.label.length > root.maxWorkspaceLabelChars
+            || /[\u0000-\u001f\u007f]/.test(item.label)
+            || root.workspaceKinds.indexOf(item.kind) < 0
+            || !Number.isInteger(item.rawId)
+            || typeof item.layout !== "string" || item.layout.length > 32
+            || typeof item.intentRatio !== "string" || item.intentRatio.length > 16
+            || typeof item.active !== "boolean"
+            || !Number.isInteger(item.windows) || item.windows < 0 || item.windows > 4096)
+          return root.invalid("Pane Ratio workspace entry is invalid.")
+      }
+    }
     if (payload.presets !== undefined) {
       if (!Array.isArray(payload.presets) || payload.presets.length < 1 || payload.presets.length > 9)
         return root.invalid("Pane Ratio preset response is invalid.")
-      var labels = {}
-      for (var index = 0; index < payload.presets.length; index++) {
-        var preset = payload.presets[index]
+      const labels = {}
+      for (let index = 0; index < payload.presets.length; index++) {
+        const preset = payload.presets[index]
         if (!preset || typeof preset.label !== "string"
             || !/^[1-9][0-9]?:[1-9][0-9]?$/.test(preset.label)
             || labels[preset.label] === true
