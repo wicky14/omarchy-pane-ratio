@@ -31,7 +31,9 @@ Pane Ratio 是一款 Omarchy 状态栏插件：它可以为每个工作区选择
 omarchy plugin add https://github.com/wicky14/omarchy-pane-ratio.git --enable
 ```
 
-无需运行 setup 脚本，也无需重新加载 Hyprland。后端直接从已安装的插件目录运行。插件 ID 沿用上游的 `io.github.r404r.pane-ratio`，因此检出位于 `~/.config/omarchy/plugins/io.github.r404r.pane-ratio`；更新和卸载请使用该 ID。
+无需运行 setup 脚本，也无需重新加载 Hyprland。后端直接从已安装的插件目录运行。
+
+插件 ID 为兼容性保留为 `io.github.r404r.pane-ratio`。仓库位于 `wicky14` 下，但更新和卸载请使用该 ID。
 
 ## 更新
 
@@ -39,17 +41,7 @@ omarchy plugin add https://github.com/wicky14/omarchy-pane-ratio.git --enable
 omarchy plugin update io.github.r404r.pane-ratio
 ```
 
-更新会快进插件的 git 检出、重新校验插件并重新加载 shell 插件，无需重新加载 Hyprland。它会显示待更新的差异并请求确认（`--yes` 可跳过）；当检出无法快进（例如存在本地改动）时会被拒绝。已保存的比例和工作区布局选择会保留，`~/.config/omarchy-pane-ratio/presets.json` 的改动仍会在下次打开面板时读取。
-
-如果在 0.6.0 之前从 `r404r/omarchy-pane-ratio` 安装，检出仍跟踪上游，而上游没有 0.6.0，因此 `omarchy plugin update` 会提示已是最新。请先重新指向远程，再更新：
-
-```bash
-git -C ~/.config/omarchy/plugins/io.github.r404r.pane-ratio \
-  remote set-url origin https://github.com/wicky14/omarchy-pane-ratio.git
-omarchy plugin update io.github.r404r.pane-ratio
-```
-
-也可以先卸载再用上面的 URL 重新添加；卸载会保留已保存的状态。
+快进检出、重新校验插件并重新加载 shell 插件，无需重新加载 Hyprland。`--yes` 可跳过确认提示；当检出存在本地改动时更新会被拒绝。已保存的比例、自定义预设和工作区布局选择都会保留。
 
 ## 运行要求
 
@@ -65,7 +57,7 @@ omarchy plugin update io.github.r404r.pane-ratio
 omarchy plugin remove io.github.r404r.pane-ratio
 ```
 
-卸载不需要 `sudo`，也不会遗留 Hyprland 快捷键或 setup 配置块。已保存的比例意图、`~/.config/omarchy-pane-ratio/presets.json` 中的自定义预设，以及 Omarchy 的工作区布局选择都会作为用户状态保留。只有在也想丢弃已保存比例时，才需要手工删除 `~/.local/state/omarchy-pane-ratio/`。
+卸载不需要 `sudo`，也不会遗留 Hyprland 快捷键或 setup 配置块。已保存的比例、自定义预设和工作区布局选择都会作为用户状态保留。只有在也想丢弃已保存比例时，才需要手工删除 `~/.local/state/omarchy-pane-ratio/`。
 
 ## 使用
 
