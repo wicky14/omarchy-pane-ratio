@@ -2,14 +2,15 @@
 
 English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-Pane Ratio is an Omarchy bar plugin for choosing Dwindle or Scrolling per workspace, remembering a left-to-right ratio, and applying that ratio whenever Dwindle is safe to adjust.
+Pane Ratio is an Omarchy bar plugin for choosing Dwindle, Scrolling, or Floating per workspace, remembering a left-to-right ratio, and applying that ratio whenever Dwindle is safe to adjust.
 
 ![Pane Ratio on an empty Omarchy workspace](assets/pane-ratio-empty-workspace.webp)
 
 ## What it does
 
 - Offers `1:3`, `1:2`, `1:1`, `2:1`, and `3:1` presets from a compact bar panel.
-- Explicitly switches the current workspace between Dwindle and Scrolling and persists the choice in Omarchy's native workspace-layout state.
+- Targets either the active workspace or any other numbered/named workspace, so a rule can be prepared before you switch to it.
+- Explicitly switches the targeted workspace between Dwindle, Scrolling, and Floating, and persists the choice in Omarchy's native workspace-layout state. Floating is available on numbered workspaces.
 - Saves the selected ratio even when the workspace has zero or one tiled window.
 - Automatically applies the saved ratio when a second tiled window appears.
 - Pauses without changing geometry when three or more tiled windows are present, then resumes after the workspace returns to two.
@@ -18,6 +19,7 @@ Pane Ratio is an Omarchy bar plugin for choosing Dwindle or Scrolling per worksp
 - Ignores floating windows.
 - Refuses ambiguous layouts instead of guessing.
 - Stores per-workspace intentions under `~/.local/state/omarchy-pane-ratio/`; it does not edit Hyprland configuration.
+- Works in both horizontal and vertical Omarchy bars.
 
 Automatic application deliberately supports exactly two horizontal, ungrouped, non-fullscreen windows on a Dwindle workspace. Scrolling and multi-level Dwindle trees need different semantics and are not silently approximated.
 
@@ -26,10 +28,18 @@ Positive-ID workspaces are tracked by their numeric ID even if their display nam
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/r404r/omarchy-pane-ratio.git --enable
+omarchy plugin add https://github.com/wicky14/omarchy-pane-ratio.git --enable
 ```
 
 No setup script or Hyprland reload is required. The backend runs directly from the installed plugin directory.
+
+## Update
+
+```bash
+omarchy plugin update io.github.r404r.pane-ratio
+```
+
+An update fast-forwards the plugin's git checkout, re-validates the plugin, and reloads the shell plugins; no Hyprland reload is needed. The update is refused if the installed checkout has local changes, and `--yes` skips the confirmation prompt. Saved ratios and workspace-layout choices are kept, and changes to `~/.config/omarchy-pane-ratio/presets.json` are still picked up on the next panel open.
 
 ## Requirements
 
@@ -49,23 +59,25 @@ Removal needs no `sudo` and leaves no Hyprland binding or setup block behind. Sa
 
 ## Use
 
-Click the Pane Ratio icon, then choose a preset. The rule belongs to the current workspace. It can be selected before the second window exists.
+Click the Pane Ratio icon, then choose a target workspace and a preset. The rule belongs to the targeted workspace; it defaults to the active one and can be selected before the second window exists.
 
 Keyboard controls inside the panel:
 
 - `1`–`9`: choose the preset at that position (the default list uses `1`–`5`)
-- `D`: forget the current workspace rule
+- `W`: open the target-workspace list
+- `F`: switch to the selected workspace when it is not the active one
+- `D`: forget the targeted workspace's rule
 - `S`: switch two panes between left/right and top/bottom
-- `L`: switch the workspace between Dwindle and Scrolling
+- `L`: cycle the targeted workspace between Dwindle, Scrolling, and Floating
 - `R`: refresh
 - Arrow keys and Enter: navigate and apply
 - Escape: close
 
-`Waiting` means the intention is saved and needs a second tiled window. `Paused` means the rule is retained but the current topology is unsafe to change. The plugin never changes a three-window tree by approximation.
+`Waiting` means the intention is saved and needs a second tiled window. `Paused` means the rule is retained but the current topology is unsafe to change. The plugin never changes a three-window tree by approximation. A workspace that is not active is read-only except for its small ratio and layout rules; press `F` to switch to it first when a ratio needs live geometry.
 
 Upgrading from 0.4 migrates ratio state to schema 2 on first use. Canonical positive-number keys keep working as numeric workspace IDs. Old nonnumeric keys remain inactive until you explicitly save a ratio on the intended named workspace; the panel reports `migration_required` instead of guessing. Schema 2 is not readable by 0.4, so restore a pre-upgrade copy of `intents.json` before rolling back to 0.4.
 
-The Dwindle and Scrolling buttons mirror Omarchy's `Super+L` workspace-layout choice, but are explicit instead of blindly toggling. The choice is written to `~/.local/state/omarchy/workspace-layouts/`, the same location Omarchy reloads on startup. A saved ratio pauses in Scrolling and resumes when the workspace returns to Dwindle and has a safe two-pane topology.
+The Dwindle and Scrolling buttons mirror Omarchy's `Super+L` workspace-layout choice, but are explicit instead of blindly toggling. The Floating button applies the same workspace-layout state and is limited to numbered workspaces; named and special workspaces reject it. The choice is written to `~/.local/state/omarchy/workspace-layouts/`, the same location Omarchy reloads on startup. A saved ratio pauses in Scrolling and Floating, and resumes when the workspace returns to Dwindle and has a safe two-pane topology.
 
 The split button mirrors Omarchy's `Super+J` “Toggle window split” for the plugin's deliberately narrower two-pane case. A top/bottom split pauses a saved left/right ratio; switching back to left/right automatically reapplies that saved ratio. Workspace layout and Dwindle split direction are separate controls.
 
