@@ -31,7 +31,7 @@ Pane Ratio は、ワークスペースごとに Dwindle・Scrolling・Floating �
 omarchy plugin add https://github.com/wicky14/omarchy-pane-ratio.git --enable
 ```
 
-setup スクリプトや Hyprland の再読み込みは不要です。バックエンドはインストール済みのプラグインディレクトリから直接実行されます。
+setup スクリプトや Hyprland の再読み込みは不要です。バックエンドはインストール済みのプラグインディレクトリから直接実行されます。プラグイン ID は上流由来の `io.github.r404r.pane-ratio` のままなので、チェックアウトは `~/.config/omarchy/plugins/io.github.r404r.pane-ratio` に置かれます。更新と削除にはこの ID を使用してください。
 
 ## アップデート
 
@@ -39,7 +39,17 @@ setup スクリプトや Hyprland の再読み込みは不要です。バック�
 omarchy plugin update io.github.r404r.pane-ratio
 ```
 
-アップデートはプラグインの git チェックアウトを fast-forward し、プラグインを再検証してからシェルプラグインを再読み込みします。Hyprland の再読み込みは不要です。インストール済みチェックアウトにローカルの変更がある場合は拒否され、`--yes` で確認プロンプトを省略できます。保存済み比率とワークスペースレイアウトの選択は保持され、`~/.config/omarchy-pane-ratio/presets.json` の変更は次にパネルを開いたときに読み込まれます。
+アップデートはプラグインの git チェックアウトを fast-forward し、プラグインを再検証してからシェルプラグインを再読み込みします。Hyprland の再読み込みは不要です。保留中の差分を表示して確認を求め（`--yes` で省略）、ローカルの変更などで fast-forward できない場合は拒否されます。保存済み比率とワークスペースレイアウトの選択は保持され、`~/.config/omarchy-pane-ratio/presets.json` の変更は次にパネルを開いたときに読み込まれます。
+
+0.6.0 より前に `r404r/omarchy-pane-ratio` からインストールした場合、チェックアウトは上流を追跡しており、上流には 0.6.0 がないため `omarchy plugin update` は「最新」と表示します。一度リモートを向け直してから更新してください：
+
+```bash
+git -C ~/.config/omarchy/plugins/io.github.r404r.pane-ratio \
+  remote set-url origin https://github.com/wicky14/omarchy-pane-ratio.git
+omarchy plugin update io.github.r404r.pane-ratio
+```
+
+削除して上記の URL から再追加してもかまいません。削除しても保存済み状態は残ります。
 
 ## 動作要件
 
@@ -55,7 +65,7 @@ omarchy plugin update io.github.r404r.pane-ratio
 omarchy plugin remove io.github.r404r.pane-ratio
 ```
 
-アンインストールに `sudo` は不要で、Hyprland のキーバインドや setup の設定ブロックも残りません。保存済みの比率指定と Omarchy のワークスペースレイアウト選択は、ユーザー状態として保持されます。保存済み比率も破棄したい場合に限り、`~/.local/state/omarchy-pane-ratio/` を手動で削除してください。
+アンインストールに `sudo` は不要で、Hyprland のキーバインドや setup の設定ブロックも残りません。保存済みの比率指定、`~/.config/omarchy-pane-ratio/presets.json` のカスタムプリセット、Omarchy のワークスペースレイアウト選択は、ユーザー状態として保持されます。保存済み比率も破棄したい場合に限り、`~/.local/state/omarchy-pane-ratio/` を手動で削除してください。
 
 ## 使い方
 

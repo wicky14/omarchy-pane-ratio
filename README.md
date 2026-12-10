@@ -31,7 +31,7 @@ Positive-ID workspaces are tracked by their numeric ID even if their display nam
 omarchy plugin add https://github.com/wicky14/omarchy-pane-ratio.git --enable
 ```
 
-No setup script or Hyprland reload is required. The backend runs directly from the installed plugin directory.
+No setup script or Hyprland reload is required. The backend runs directly from the installed plugin directory. The plugin id stays `io.github.r404r.pane-ratio` (inherited from upstream), so the checkout lives in `~/.config/omarchy/plugins/io.github.r404r.pane-ratio`; use that id for updates and removal.
 
 ## Update
 
@@ -39,7 +39,17 @@ No setup script or Hyprland reload is required. The backend runs directly from t
 omarchy plugin update io.github.r404r.pane-ratio
 ```
 
-An update fast-forwards the plugin's git checkout, re-validates the plugin, and reloads the shell plugins; no Hyprland reload is needed. The update is refused if the installed checkout has local changes, and `--yes` skips the confirmation prompt. Saved ratios and workspace-layout choices are kept, and changes to `~/.config/omarchy-pane-ratio/presets.json` are still picked up on the next panel open.
+An update fast-forwards the plugin's git checkout, re-validates the plugin, and reloads the shell plugins; no Hyprland reload is needed. It shows the pending diff and asks for confirmation unless `--yes` is passed, and it is refused when the checkout cannot fast-forward, for example because of local changes. Saved ratios and workspace-layout choices are kept, and changes to `~/.config/omarchy-pane-ratio/presets.json` are still picked up on the next panel open.
+
+If the plugin was installed from `r404r/omarchy-pane-ratio` before 0.6.0, its checkout still tracks upstream, which has no 0.6.0 release, so `omarchy plugin update` will report it as up to date. Repoint the remote once, then update:
+
+```bash
+git -C ~/.config/omarchy/plugins/io.github.r404r.pane-ratio \
+  remote set-url origin https://github.com/wicky14/omarchy-pane-ratio.git
+omarchy plugin update io.github.r404r.pane-ratio
+```
+
+Removing and re-adding from the URL above also works, since removal keeps your saved state.
 
 ## Requirements
 
@@ -55,7 +65,7 @@ No additional Python package, privileged command, background service, or network
 omarchy plugin remove io.github.r404r.pane-ratio
 ```
 
-Removal needs no `sudo` and leaves no Hyprland binding or setup block behind. Saved ratio intentions and Omarchy's per-workspace layout choices remain as user state. Remove `~/.local/state/omarchy-pane-ratio/` manually only if you also want to discard the saved ratios.
+Removal needs no `sudo` and leaves no Hyprland binding or setup block behind. Saved ratio intentions, custom presets in `~/.config/omarchy-pane-ratio/presets.json`, and Omarchy's per-workspace layout choices remain as user state. Remove `~/.local/state/omarchy-pane-ratio/` manually only if you also want to discard the saved ratios.
 
 ## Use
 
